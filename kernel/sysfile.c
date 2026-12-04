@@ -198,6 +198,165 @@ isdirempty(struct inode *dp)
   return 1;
 }
 
+// 1 if a is b or an ancestor of b. Caller holds renamelock, no inode locks.
+static int
+isancestor(struct inode *a, struct inode *b)
+{
+  struct inode *cur = idup(b), *next;
+  int steps = 0;
+
+  for(;;){
+    if(cur == a){ iput(cur); return 1; }
+    if(cur->inum == ROOTINO || ++steps > 1000){
+      iput(cur);
+      return steps > 1000;       // pathological: refuse
+    }
+    ilock(cur);
+    if(cur->type != T_DIR){ iunlock(cur); iput(cur); return 1; }
+    next = dirlookup(cur, "..", 0);
+    iunlock(cur);
+    iput(cur);
+    if(next == 0)
+      return 0;
+    cur = next;
+  }
+}
+
+static int
+isdots(char *s)
+{
+  return namecmp(s, ".") == 0 || namecmp(s, "..") == 0;
+}
+
+// returns 0 ok, -1 error (nothing changed), 1 = lookups changed, retry
+static int
+dorename(struct inode *odp, char *oname, struct inode *ndp, char *nname)
+{
+  struct inode *ip = 0, *tp = 0, *first = odp, *second = 0, *x;
+  struct dirent de;
+  uint ooff = 0, noff = 0, doff = 0;
+  int r = -1, isdir = 0, tpdir = 0;
+
+  // ---- phase 1: look up and check; no multi-lock holding ----
+  ilock(odp);
+  ip = dirlookup(odp, oname, 0);
+  iunlock(odp);
+  if(ip == 0)
+    goto done;
+  ilock(ndp);
+  tp = dirlookup(ndp, nname, 0);
+  iunlock(ndp);
+  if(tp == ip){ r = 0; goto done; }          // same inode: no-op
+
+  ilock(ip); isdir = (ip->type == T_DIR); iunlock(ip);
+  if(tp){
+    ilock(tp); tpdir = (tp->type == T_DIR); iunlock(tp);
+    if(tpdir != isdir)
+      goto done;                             // file <-> dir
+    if(isancestor(tp, odp))                  // target is source's ancestor
+      goto done;
+  }
+  if(isdir && isancestor(ip, ndp))           // into own subtree
+    goto done;
+
+  if(odp != ndp){                            // choose parent lock order
+    if(isancestor(odp, ndp))      { first = odp; second = ndp; }
+    else if(isancestor(ndp, odp)) { first = ndp; second = odp; }
+    else if(odp->inum < ndp->inum){ first = odp; second = ndp; }
+    else                          { first = ndp; second = odp; }
+  }
+
+  // ---- phase 2: lock, revalidate ----
+  ilock(first);
+  if(second)
+    ilock(second);
+
+  x = dirlookup(odp, oname, &ooff);
+  if(x) iput(x);
+  if(x != ip){ r = 1; goto unlock_parents; }
+  x = dirlookup(ndp, nname, &noff);
+  if(x) iput(x);
+  if(x != tp){ r = 1; goto unlock_parents; }
+  if(ndp->nlink == 0)                        // destination dir was removed
+    goto unlock_parents;
+
+  ilock(ip);
+  if(tp)
+    ilock(tp);
+  if(tpdir && !isdirempty(tp))
+    goto unlock_all;
+
+  // ---- phase 3: every check passed; modify ----
+  if(tp == 0){
+    if(dirlink(ndp, nname, ip->inum) < 0)    // only step that can fail
+      goto unlock_all;
+  } else {
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, nname, DIRSIZ);
+    if(writei(ndp, 0, (uint64)&de, noff, sizeof(de)) != sizeof(de))
+      panic("rename: overwrite");
+    if(tpdir){ ndp->nlink--; iupdate(ndp); } // lost a subdirectory
+    tp->nlink--;
+    iupdate(tp);
+  }
+  memset(&de, 0, sizeof(de));
+  if(writei(odp, 0, (uint64)&de, ooff, sizeof(de)) != sizeof(de))
+    panic("rename: erase");
+
+  if(isdir && odp != ndp){                   // reparent the directory
+    x = dirlookup(ip, "..", &doff);
+    if(x == 0) panic("rename: no ..");
+    iput(x);
+    memset(&de, 0, sizeof(de));
+    de.inum = ndp->inum;
+    strncpy(de.name, "..", DIRSIZ);
+    if(writei(ip, 0, (uint64)&de, doff, sizeof(de)) != sizeof(de))
+      panic("rename: ..");
+    odp->nlink--; iupdate(odp);
+    ndp->nlink++; iupdate(ndp);
+  }
+  r = 0;
+
+unlock_all:
+  if(tp) iunlock(tp);
+  iunlock(ip);
+unlock_parents:
+  if(second) iunlock(second);
+  iunlock(first);
+done:
+  if(tp) iput(tp);   // may free the replaced inode; still inside the transaction
+  if(ip) iput(ip);
+  return r;
+}
+
+extern struct sleeplock renamelock;
+uint64
+sys_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH], oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *odp = 0, *ndp = 0;
+  int r = -1;
+
+  if(argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  acquiresleep(&renamelock);          // AFTER begin_op
+  odp = nameiparent(old, oname);
+  ndp = nameiparent(new, nname);
+  if(odp && ndp && !isdots(oname) && !isdots(nname)){
+    do {
+      r = dorename(odp, oname, ndp, nname);
+    } while(r == 1);
+  }
+  if(ndp) iput(ndp);
+  if(odp) iput(odp);
+  releasesleep(&renamelock);
+  end_op();
+  return r;
+}
+
 uint64
 sys_unlink(void)
 {
@@ -383,6 +542,7 @@ sys_open(void)
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->append = (omode & O_APPEND) ? 1 : 0;
 
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);

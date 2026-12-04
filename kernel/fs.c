@@ -25,6 +25,7 @@
 // there should be one superblock per disk device, but we run with
 // only one device
 struct superblock sb;
+struct sleeplock renamelock;
 
 // Read the super block.
 static void
@@ -41,6 +42,7 @@ readsb(int dev, struct superblock *sb)
 void
 fsinit(int dev)
 {
+  initsleeplock(&renamelock, "rename");
   readsb(dev, &sb);
   if (sb.magic != FSMAGIC)
     panic("invalid file system");

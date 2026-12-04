@@ -31,6 +31,7 @@ int wait2(int*, struct rusage*);
 int getprocs(struct pstat*);//task1
 int getpriority(void);//task2
 int setpriority(int);//task2
+int rename(const char*, const char*);
 
 // ulib.c
 int stat(const char *, struct stat *);
